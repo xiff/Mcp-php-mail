@@ -38,6 +38,9 @@ final class Db
             CREATE TABLE IF NOT EXISTS rate_limits (
                 k TEXT PRIMARY KEY, window INTEGER NOT NULL, hits INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS send_requests (
+                id_hash TEXT PRIMARY KEY, folder TEXT NOT NULL, uid INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                recipients TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
             SQL);
 
         return $pdo;
@@ -48,5 +51,6 @@ final class Db
     {
         $pdo->exec('UPDATE auth_codes SET revoked = 1; UPDATE access_tokens SET revoked = 1;
                     UPDATE refresh_tokens SET revoked = 1; DELETE FROM pending_auth;');
+        $pdo->exec("UPDATE send_requests SET status = 'revoked' WHERE status = 'pending'");
     }
 }

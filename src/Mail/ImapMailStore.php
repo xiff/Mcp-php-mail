@@ -17,10 +17,12 @@ final class ImapMailStore implements MailStore
 {
     private const MAX_PART_BYTES = 2_000_000;
 
-    private ?Mailbox $mailbox = null;
+    private ?Mailbox $mailbox;
 
-    public function __construct(private readonly array $cfg)
+    /** $mailbox : injection réservée aux tests d'intégration (serveur local sans TLS). */
+    public function __construct(private readonly array $cfg, ?Mailbox $mailbox = null)
     {
+        $this->mailbox = $mailbox;
     }
 
     public function listFolders(): array
@@ -33,39 +35,39 @@ final class ImapMailStore implements MailStore
         return $out;
     }
 
-    public function search(string $folder, ?string $text, ?string $from, ?\DateTimeImmutable $since, bool $unseenOnly, int $limit): array
+    public function status(string $folder): array
+    {
+        $s = $this->mailbox()->folders()->findOrFail($folder)->status();
+
+        return ['messages' => (int) ($s['MESSAGES'] ?? 0), 'unseen' => (int) ($s['UNSEEN'] ?? 0)];
+    }
+
+    public function search(string $folder, array $c, int $limit): array
     {
         $q = $this->mailbox()->folders()->findOrFail($folder)->messages()
             ->leaveUnread()->withHeaders()->withFlags()->withBodyStructure();
-        if ($text !== null) {
-            $q->text($text);
+        foreach (['text', 'from', 'to', 'subject', 'since', 'before'] as $k) {
+            if (($c[$k] ?? null) !== null) {
+                $q->{$k}($c[$k]);
+            }
         }
-        if ($from !== null) {
-            $q->from($from);
-        }
-        if ($since !== null) {
-            $q->since($since);
-        }
-        if ($unseenOnly) {
+        if ($c['unseen'] ?? false) {
             $q->unseen();
+        }
+        if ($c['has_attachment'] ?? false) {
+            // shortcut: IMAP ne sait pas chercher « a une pièce jointe » ; multipart/mixed est l'approximation usuelle.
+            $q->header('Content-Type', 'multipart/mixed');
+        }
+        if (isset($c['header'])) {
+            $q->header($c['header'][0], $c['header'][1]);
+        }
+        if (isset($c['max_uid'])) {
+            $q->uid(1, $c['max_uid']);
         }
 
         $out = [];
         foreach ($q->newest()->limit($limit)->get() as $m) {
-            /** @var Message $m */
-            $part = $this->textPart($m, false) ?? $this->textPart($m, true);
-            $snippet = $part ? (string) $this->fetchPart($m, $part) : '';
-            if ($part?->isHtml()) {
-                $snippet = HtmlToText::convert($snippet);
-            }
-            $out[] = [
-                'uid' => $m->uid(),
-                'date' => $m->date()?->toIso8601String(),
-                'from' => (string) $m->from()?->email(),
-                'subject' => (string) $m->subject(),
-                'snippet' => $snippet,
-                'flags' => array_values(array_map('strval', $m->flags())),
-            ];
+            $out[] = $this->summary($m);
         }
 
         return $out;
@@ -73,9 +75,8 @@ final class ImapMailStore implements MailStore
 
     public function getMessage(string $folder, int $uid): ?array
     {
-        $m = $this->mailbox()->folders()->findOrFail($folder)->messages()
-            ->leaveUnread()->withHeaders()->withFlags()->withBodyStructure()->find($uid);
-        if (!$m instanceof Message) {
+        $m = $this->find($folder, $uid);
+        if ($m === null) {
             return null;
         }
         $textPart = $this->textPart($m, false);
@@ -87,27 +88,43 @@ final class ImapMailStore implements MailStore
             }
         }
 
-        return [
-            'uid' => $m->uid(),
-            'date' => $m->date()?->toIso8601String(),
-            'from' => (string) $m->from()?->email(),
-            'to' => array_map(fn ($a) => $a->email(), $m->to()),
+        return $this->summary($m, false) + [
             'cc' => array_map(fn ($a) => $a->email(), $m->cc()),
-            'subject' => (string) $m->subject(),
-            'message_id' => $m->messageId(),
             'references' => $m->header('References')?->getRawValue(),
-            'flags' => array_values(array_map('strval', $m->flags())),
+            'in_reply_to' => $m->header('In-Reply-To')?->getRawValue(),
             'text' => $textPart ? $this->fetchPart($m, $textPart) : null,
             'html' => $htmlPart ? $this->fetchPart($m, $htmlPart) : null,
             'attachments' => $attachments,
         ];
     }
 
-    public function appendDraft(string $folder, string $rawMessage): ?int
+    public function rawMessage(string $folder, int $uid): ?string
     {
-        $uid = $this->mailbox()->folders()->findOrFail($folder)->messages()->append($rawMessage, ['\\Draft']);
+        $m = $this->mailbox()->folders()->findOrFail($folder)->messages()
+            ->leaveUnread()->withHeaders()->withBody()->find($uid);
+
+        // shortcut: ImapEngine recolle en-têtes et corps (espaces de bord du corps retirés) ; sans effet sur nos brouillons.
+        return $m instanceof Message ? (string) $m : null;
+    }
+
+    public function appendMessage(string $folder, string $rawMessage, array $flags): ?int
+    {
+        $uid = $this->mailbox()->folders()->findOrFail($folder)->messages()->append($rawMessage, $flags);
 
         return $uid > 0 ? $uid : null;
+    }
+
+    public function moveMessage(string $folder, int $uid, string $target): void
+    {
+        // MOVE seulement : le repli copie + \Deleted + EXPUNGE global effacerait d'autres messages.
+        if (!in_array('MOVE', $this->mailbox()->capabilities(), true)) {
+            throw new \RuntimeException('IMAP server lacks MOVE capability');
+        }
+        $m = $this->mailbox()->folders()->findOrFail($folder)->messages()->find($uid);
+        if (!$m instanceof Message) {
+            throw new \RuntimeException('Message not found');
+        }
+        $m->move($target);
     }
 
     public function close(): void
@@ -124,6 +141,38 @@ final class ImapMailStore implements MailStore
             $this->close();
         } catch (\Throwable) {
         }
+    }
+
+    private function find(string $folder, int $uid): ?Message
+    {
+        $m = $this->mailbox()->folders()->findOrFail($folder)->messages()
+            ->leaveUnread()->withHeaders()->withFlags()->withBodyStructure()->find($uid);
+
+        return $m instanceof Message ? $m : null;
+    }
+
+    private function summary(Message $m, bool $withSnippet = true): array
+    {
+        $snippet = '';
+        if ($withSnippet) {
+            $part = $this->textPart($m, false) ?? $this->textPart($m, true);
+            $snippet = $part ? (string) $this->fetchPart($m, $part) : '';
+            if ($part?->isHtml()) {
+                $snippet = HtmlToText::convert($snippet);
+            }
+        }
+
+        return [
+            'uid' => $m->uid(),
+            'date' => $m->date()?->toIso8601String(),
+            'from' => (string) $m->from()?->email(),
+            'to' => array_map(fn ($a) => $a->email(), $m->to()),
+            'subject' => (string) $m->subject(),
+            'snippet' => $snippet,
+            'flags' => array_values(array_map('strval', $m->flags())),
+            'message_id' => $m->messageId(),
+            'mcp_tag' => $m->header(DraftGuard::HEADER)?->getRawValue(),
+        ];
     }
 
     private function mailbox(): Mailbox

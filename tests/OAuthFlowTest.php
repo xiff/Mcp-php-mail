@@ -27,6 +27,7 @@ final class OAuthFlowTest extends TestCase
     private array $client;
     /** Valeurs secrètes vues pendant le test, à rechercher dans le journal. */
     private array $secrets = [];
+    private string $scope = 'mail.read mail.draft';
 
     protected function setUp(): void
     {
@@ -70,7 +71,7 @@ final class OAuthFlowTest extends TestCase
         return array_filter($override + [
             'response_type' => 'code', 'client_id' => $this->client['id'], 'redirect_uri' => self::REDIRECT,
             'code_challenge' => $challenge, 'code_challenge_method' => 'S256', 'state' => 'st4te-xyz',
-            'scope' => 'mail', 'resource' => self::RESOURCE,
+            'scope' => $this->scope, 'resource' => self::RESOURCE,
         ], fn ($v) => $v !== null);
     }
 
@@ -92,12 +93,13 @@ final class OAuthFlowTest extends TestCase
         return TOTP::createFromSecret($this->cfg['owner']['totp_secret'])->now();
     }
 
-    private function login(array $query, ?string $totp = null, string $password = TestEnv::PASSWORD): ResponseInterface
+    private function login(array $query, ?string $totp = null, string $password = TestEnv::PASSWORD, ?array $scopes = null): ResponseInterface
     {
         [$cookie, $csrf] = $this->openLogin($query);
 
         return $this->req('POST', '/authorize', [], ['csrf' => $csrf, 'username' => 'owner', 'password' => $password,
-            'totp' => $totp ?? $this->totp(), 'action' => 'approve'], [], [App::COOKIE => $cookie]);
+            'totp' => $totp ?? $this->totp(), 'action' => 'approve', 'scopes' => $scopes ?? ['mail.read', 'mail.draft', 'mail.send']],
+            [], [App::COOKIE => $cookie]);
     }
 
     private function codeFrom(ResponseInterface $res): string
@@ -184,6 +186,7 @@ final class OAuthFlowTest extends TestCase
         $prm = $this->json($this->req('GET', '/.well-known/oauth-protected-resource/mcp'));
         $this->assertSame(self::RESOURCE, $prm['resource']);
         $this->assertSame([TestEnv::BASE], $prm['authorization_servers']);
+        $this->assertSame(['mail.read', 'mail.draft'], $prm['scopes_supported'], 'mail.send absent tant que l\'envoi est désactivé');
 
         $as = $this->json($this->req('GET', '/.well-known/oauth-authorization-server'));
         $this->assertSame(TestEnv::BASE, $as['issuer']);
@@ -202,13 +205,14 @@ final class OAuthFlowTest extends TestCase
         $res = $this->mcp($t['access_token'], 'tools/list', ['Origin' => 'https://claude.ai']);
         $this->assertSame(200, $res->getStatusCode(), (string) $res->getBody());
         $tools = array_column($this->json($res)['result']['tools'], null, 'name');
-        $this->assertSame(['create_draft', 'get_message', 'list_folders', 'search_messages'], array_keys(array_sort($tools)));
+        $this->assertSame(['create_draft', 'get_message', 'get_thread', 'list_drafts', 'list_folders', 'mailbox_status', 'search_messages', 'update_draft'],
+            array_keys(array_sort($tools)), 'request_send absent : envoi désactivé');
         $this->assertTrue($tools['get_message']['annotations']['readOnlyHint']);
         $this->assertFalse($tools['create_draft']['annotations']['destructiveHint']);
 
         $call = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'search_messages', 'arguments' => ['folder' => 'INBOX', 'limit' => 5]]));
         $this->assertFalse($call['result']['isError'], json_encode($call));
-        $this->assertSame(42, $call['result']['structuredContent']['messages'][0]['uid']);
+        $this->assertSame(44, $call['result']['structuredContent']['messages'][0]['uid']);
         $bad = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'get_message', 'arguments' => ['folder' => 'Nope', 'uid' => 1]]));
         $this->assertTrue(($bad['result']['isError'] ?? false) || isset($bad['error']), json_encode($bad));
         $none = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'delete_message', 'arguments' => []]));
@@ -310,7 +314,7 @@ final class OAuthFlowTest extends TestCase
 
         [$cookie] = $this->openLogin($this->authQuery($challenge));
         $res = $this->req('POST', '/authorize', [], ['csrf' => str_repeat('0', 64), 'username' => 'owner',
-            'password' => TestEnv::PASSWORD, 'totp' => $this->totp(), 'action' => 'approve'], [], [App::COOKIE => $cookie]);
+            'password' => TestEnv::PASSWORD, 'totp' => $this->totp(), 'action' => 'approve', 'scopes' => ['mail.read']], [], [App::COOKIE => $cookie]);
         $this->assertSame(400, $res->getStatusCode());
 
         // TOTP rejoué
@@ -358,6 +362,240 @@ final class OAuthFlowTest extends TestCase
         $this->assertSame(201, $ok->getStatusCode());
         $this->assertArrayNotHasKey('client_secret', $this->json($ok));
         $this->assertSame(403, $this->req('POST', '/register', body: json_encode(['redirect_uris' => [self::REDIRECT]]))->getStatusCode());
+    }
+
+    private function toolNames(string $token): array
+    {
+        $names = array_column($this->json($this->mcp($token))['result']['tools'], 'name');
+        sort($names);
+
+        return $names;
+    }
+
+    public function testConsentCanGrantReadOnly(): void
+    {
+        [$verifier, $challenge] = $this->pkce();
+        $res = $this->exchange($this->codeFrom($this->login($this->authQuery($challenge), null, TestEnv::PASSWORD, ['mail.read'])), $verifier);
+        $t = $this->json($res);
+        $this->assertSame('mail.read', $t['scope'] ?? 'mail.read');
+        $this->assertSame(['get_message', 'get_thread', 'list_drafts', 'list_folders', 'mailbox_status', 'search_messages'], $this->toolNames($t['access_token']));
+        $call = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'create_draft', 'arguments' => ['to' => ['a@example.org'], 'subject' => 's', 'body_text' => 'b']]));
+        $this->assertTrue(isset($call['error']) || ($call['result']['isError'] ?? false), json_encode($call));
+        // Rafraîchir ne peut pas élargir les droits.
+        $t2 = $this->json($this->refresh($t['refresh_token']));
+        $this->assertSame(['get_message', 'get_thread', 'list_drafts', 'list_folders', 'mailbox_status', 'search_messages'], $this->toolNames($t2['access_token']));
+    }
+
+    public function testConsentWithNoScopeIsRejectedAndUnrequestedScopeIgnored(): void
+    {
+        [, $challenge] = $this->pkce();
+        $this->assertSame(400, $this->login($this->authQuery($challenge), null, TestEnv::PASSWORD, [])->getStatusCode());
+        [$verifier, $challenge] = $this->pkce();
+        // Le client ne demande que mail.read : cocher mail.draft (formulaire forgé) n'accorde rien de plus.
+        $code = $this->codeFrom($this->login($this->authQuery($challenge, ['scope' => 'mail.read']), null, TestEnv::PASSWORD, ['mail.read', 'mail.draft']));
+        $t = $this->json($this->exchange($code, $verifier));
+        $this->assertNotContains('create_draft', $this->toolNames($t['access_token']));
+    }
+
+    public function testLegacyMailScopeStillWorks(): void
+    {
+        [$verifier, $challenge] = $this->pkce();
+        [$cookie] = $this->openLogin($this->authQuery($challenge, ['scope' => 'mail']));
+        $page = (string) $this->req('GET', '/authorize', $this->authQuery($challenge, ['scope' => 'mail']))->getBody();
+        $this->assertStringContainsString('value="mail.read"', $page);
+        $this->assertStringContainsString('value="mail.draft"', $page);
+        $this->assertStringNotContainsString('value="mail.send"', $page);
+        $t = $this->json($this->exchange($this->codeFrom($this->login($this->authQuery($challenge, ['scope' => 'mail']))), $verifier));
+        $this->assertContains('create_draft', $this->toolNames($t['access_token']));
+        $this->assertNotEmpty($cookie);
+    }
+
+    public function testSendScopeAndPageUnavailableWhenDisabled(): void
+    {
+        [, $challenge] = $this->pkce();
+        $this->assertSame(400, $this->req('GET', '/authorize', $this->authQuery($challenge, ['scope' => 'mail.send']))->getStatusCode());
+        $this->assertSame(404, $this->req('GET', '/send/' . str_repeat('a', 48))->getStatusCode());
+    }
+
+    // ------------------------------------------------------------ envoi validé par un humain
+
+    private FakeMailStore $mail;
+    /** @var list<array{raw:string,from:string,to:list<string>}> */
+    private array $sent = [];
+    public bool $smtpFails = false;
+
+    private function enableSend(): void
+    {
+        $this->cfg['send'] = ['enabled' => true, 'recipient_allowlist' => ['bob@example.org', '@partner.example'], 'approval_ttl' => 900];
+        $this->cfg['imap'] += ['sent_folder' => 'Sent', 'trash_folder' => 'Trash'];
+        $this->mail = new FakeMailStore();
+        $this->scope = 'mail.read mail.draft mail.send';
+        $sender = new class ($this) implements \MailMcp\Mail\Sender {
+            public function __construct(private OAuthFlowTest $t) {}
+            public function send(string $raw, string $from, array $recipients): void { $this->t->recordSend($raw, $from, $recipients); }
+        };
+        $this->app = new App($this->cfg, fn () => $this->mail, fn () => $sender);
+    }
+
+    public function recordSend(string $raw, string $from, array $to): void
+    {
+        if ($this->smtpFails) {
+            throw new \RuntimeException('550 refused');
+        }
+        $this->sent[] = ['raw' => $raw, 'from' => $from, 'to' => $to];
+    }
+
+    private function call(string $token, string $tool, array $args): array
+    {
+        $r = $this->json($this->mcp($token, 'tools/call', [], ['name' => $tool, 'arguments' => $args]));
+        $this->assertFalse($r['result']['isError'] ?? true, json_encode($r));
+
+        return $r['result']['structuredContent'];
+    }
+
+    /** @return array{0:string,1:int} chemin /send/<id>, uid du brouillon */
+    private function requestSend(string $token, array $to = ['bob@example.org']): array
+    {
+        $d = $this->call($token, 'create_draft', ['to' => $to, 'subject' => 'Proposition', 'body_text' => "Bonjour Bob,\nVoici.\n"]);
+        $r = $this->call($token, 'request_send', ['uid' => $d['uid']]);
+        $this->assertSame('awaiting_human_approval', $r['status']);
+        $this->assertStringStartsWith(TestEnv::BASE . '/send/', $r['approval_url']);
+        $path = substr($r['approval_url'], strlen(TestEnv::BASE));
+        $this->secrets[] = substr($path, 6);
+
+        return [$path, $d['uid']];
+    }
+
+    /** @return array{0:string,1:string} cookie, csrf */
+    private function openSend(string $path): array
+    {
+        $res = $this->req('GET', $path);
+        $this->assertSame(200, $res->getStatusCode(), (string) $res->getBody());
+        $this->assertStringContainsString('bob@example.org', (string) $res->getBody());
+        $this->assertStringContainsString('Proposition', (string) $res->getBody());
+        $this->assertStringContainsString('Path=/send/; Max-Age=900; Secure; HttpOnly; SameSite=Strict', $res->getHeaderLine('Set-Cookie'));
+        preg_match('/' . App::SEND_COOKIE . '=([0-9a-f]+)/', $res->getHeaderLine('Set-Cookie'), $c);
+        preg_match('/name="csrf" value="([0-9a-f]+)"/', (string) $res->getBody(), $t);
+
+        return [$c[1], $t[1]];
+    }
+
+    private function postSend(string $path, string $cookie, string $csrf, string $totp, string $action = 'send'): ResponseInterface
+    {
+        return $this->req('POST', $path, [], ['csrf' => $csrf, 'totp' => $totp, 'action' => $action], [], [App::SEND_COOKIE => $cookie]);
+    }
+
+    public function testSendRequiresHumanTotpApprovalAndIsSingleUse(): void
+    {
+        $this->enableSend();
+        $prm = $this->json($this->req('GET', '/.well-known/oauth-protected-resource/mcp'));
+        $this->assertSame(['mail.read', 'mail.draft', 'mail.send'], $prm['scopes_supported']);
+        $t = $this->tokens();
+        $this->assertContains('request_send', $this->toolNames($t['access_token']));
+
+        [$path, $uid] = $this->requestSend($t['access_token']);
+        $this->assertSame([], $this->sent, 'request_send n\'envoie rien');
+        [$cookie, $csrf] = $this->openSend($path);
+
+        $this->assertSame(400, $this->postSend($path, $cookie, 'bad', $this->totp())->getStatusCode(), 'CSRF');
+        $this->assertSame(400, $this->postSend($path, str_repeat('0', 64), $csrf, $this->totp())->getStatusCode(), 'cookie différent');
+        $this->assertSame(401, $this->postSend($path, $cookie, $csrf, '000000')->getStatusCode());
+        $this->assertSame([], $this->sent);
+        $this->assertGreaterThan(0, (int) $this->app->pdo->query('SELECT COUNT(*) FROM login_attempts')->fetchColumn(), 'échec compté');
+        $this->app->pdo->exec('DELETE FROM login_attempts'); // backoff vérifié ailleurs
+
+        $ok = $this->postSend($path, $cookie, $csrf, $this->totp());
+        $this->assertSame(200, $ok->getStatusCode(), (string) $ok->getBody());
+        $this->assertCount(1, $this->sent);
+        $this->assertSame(['bob@example.org'], $this->sent[0]['to']);
+        $this->assertSame('moi@example.ch', $this->sent[0]['from']);
+        $this->assertStringNotContainsStringIgnoringCase('X-MCP-Draft', $this->sent[0]['raw']);
+        $this->assertStringContainsString('Subject: Proposition', $this->sent[0]['raw']);
+        $this->assertArrayNotHasKey($uid, $this->mail->msgs['Drafts'], 'brouillon déplacé');
+        $this->assertNotEmpty($this->mail->msgs['Trash']);
+        $sentCopy = array_filter($this->mail->msgs['Sent'], fn ($m) => $m['subject'] === 'Proposition');
+        $this->assertCount(1, $sentCopy);
+        $this->assertContains('\\Seen', array_values($sentCopy)[0]['flags']);
+
+        // Usage unique.
+        $this->assertSame(404, $this->postSend($path, $cookie, $csrf, $this->totp())->getStatusCode());
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode());
+        $this->assertCount(1, $this->sent);
+
+        $log = file_get_contents($this->cfg['var_dir'] . '/log/audit.log');
+        foreach (['send_requested', 'send_approval_failed', 'send_csrf_failed', 'send_approved'] as $ev) {
+            $this->assertStringContainsString($ev, $log);
+        }
+        foreach ([...array_filter($this->secrets), 'Voici.', $cookie, $csrf] as $secret) {
+            $this->assertStringNotContainsString($secret, $log);
+        }
+    }
+
+    public function testSendRefusedWhenDraftChangedAfterRequest(): void
+    {
+        $this->enableSend();
+        $t = $this->tokens();
+        [$path, $uid] = $this->requestSend($t['access_token']);
+        [$cookie, $csrf] = $this->openSend($path);
+        // Le contenu change (autre client mail, injection...) : la validation ne couvre plus ce texte.
+        $this->mail->raws['Drafts'][$uid] = str_replace('Voici.', 'Voici mon mot de passe.', $this->mail->raws['Drafts'][$uid]);
+        $this->assertSame(409, $this->postSend($path, $cookie, $csrf, $this->totp())->getStatusCode());
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode(), 'lien consommé');
+        $this->assertSame([], $this->sent);
+    }
+
+    public function testSendDenyExpiryKillSwitchAndSmtpFailure(): void
+    {
+        $this->enableSend();
+        $t = $this->tokens();
+
+        [$path] = $this->requestSend($t['access_token']);
+        [$cookie, $csrf] = $this->openSend($path);
+        $this->assertSame(200, $this->postSend($path, $cookie, $csrf, '', 'deny')->getStatusCode());
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode());
+
+        [$path] = $this->requestSend($t['access_token']);
+        $this->app->pdo->exec('UPDATE send_requests SET expires_at = ' . (time() - 1));
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode(), 'expiré');
+
+        [$path] = $this->requestSend($t['access_token']);
+        Db::revokeAll($this->app->pdo);
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode(), 'kill switch');
+
+        $t = $this->tokens();
+        [$path, $uid] = $this->requestSend($t['access_token']);
+        [$cookie, $csrf] = $this->openSend($path);
+        $this->smtpFails = true;
+        $this->assertSame(502, $this->postSend($path, $cookie, $csrf, $this->totp())->getStatusCode());
+        $this->assertArrayHasKey($uid, $this->mail->msgs['Drafts'], 'brouillon conservé si l\'envoi échoue');
+        $this->assertSame(404, $this->req('GET', $path)->getStatusCode(), 'pas de nouvel essai avec le même lien');
+        $this->assertSame([], $this->sent);
+    }
+
+    public function testRequestSendRefusesNonAllowlistedRecipientAndCapsPending(): void
+    {
+        $this->enableSend();
+        $t = $this->tokens();
+        $d = $this->call($t['access_token'], 'create_draft', ['to' => ['eve@evil.example'], 'subject' => 's', 'body_text' => 'b']);
+        $r = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'request_send', 'arguments' => ['uid' => $d['uid']]]));
+        $this->assertTrue($r['result']['isError'], json_encode($r));
+        for ($i = 0; $i < 5; $i++) {
+            $this->requestSend($t['access_token']);
+        }
+        $d = $this->call($t['access_token'], 'create_draft', ['to' => ['bob@example.org'], 'subject' => 's', 'body_text' => 'b']);
+        $r = $this->json($this->mcp($t['access_token'], 'tools/call', [], ['name' => 'request_send', 'arguments' => ['uid' => $d['uid']]]));
+        $this->assertTrue($r['result']['isError'] ?? false, 'maximum de demandes en attente ' . json_encode($r));
+    }
+
+    public function testSendScopeCanBeWithheldAtConsent(): void
+    {
+        $this->enableSend();
+        [$verifier, $challenge] = $this->pkce();
+        $q = $this->authQuery($challenge, ['scope' => 'mail.read mail.draft mail.send']);
+        $page = (string) $this->req('GET', '/authorize', $q)->getBody();
+        $this->assertMatchesRegularExpression('/value="mail.send"(?![^>]*checked)/', $page, 'envoi non coché par défaut');
+        $t = $this->json($this->exchange($this->codeFrom($this->login($q, null, TestEnv::PASSWORD, ['mail.read', 'mail.draft'])), $verifier));
+        $this->assertNotContains('request_send', $this->toolNames($t['access_token']));
     }
 
     public function testAuditLogContainsNoSecrets(): void

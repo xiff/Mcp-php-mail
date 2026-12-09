@@ -26,7 +26,7 @@ final class TokenValidator
         $this->jwt = Configuration::forAsymmetricSigner(new Sha256(), InMemory::plainText('unused'), InMemory::file($publicKeyFile));
     }
 
-    /** @return ?array{jti:string, sub:string, client_id:string} null si invalide */
+    /** @return ?array{jti:string, sub:string, client_id:string, scopes:list<string>} null si invalide */
     public function validate(string $jwt): ?array
     {
         try {
@@ -56,6 +56,7 @@ final class TokenValidator
             return null;
         }
 
-        return ['jti' => $jti, 'sub' => (string) $token->claims()->get('sub'), 'client_id' => (string) $token->claims()->get('client_id')];
+        return ['jti' => $jti, 'sub' => (string) $token->claims()->get('sub'), 'client_id' => (string) $token->claims()->get('client_id'),
+            'scopes' => array_values(array_filter(explode(' ', (string) $token->claims()->get('scope'))))];
     }
 }

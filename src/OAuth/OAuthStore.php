@@ -34,6 +34,7 @@ final class OAuthStore implements ClientRepositoryInterface, AccessTokenReposito
         private readonly AuditLog $log,
         private readonly string $issuer,
         private readonly string $resource,
+        private readonly bool $sendEnabled = false,
     ) {
     }
 
@@ -93,13 +94,19 @@ final class OAuthStore implements ClientRepositoryInterface, AccessTokenReposito
 
     public function getScopeEntityByIdentifier(string $identifier): ?ScopeEntityInterface
     {
-        return $identifier === Scope::MAIL ? new Scope(Scope::MAIL) : null;
+        return in_array($identifier, [Scope::LEGACY, ...Scope::normalize([Scope::LEGACY, Scope::SEND], $this->sendEnabled)], true)
+            ? new Scope($identifier) : null;
     }
 
     public function finalizeScopes(array $scopes, string $grantType, ClientEntityInterface $clientEntity,
         ?string $userIdentifier = null, ?string $authCodeId = null): array
     {
-        return [new Scope(Scope::MAIL)];
+        $ids = Scope::normalize(array_map(fn (ScopeEntityInterface $sc) => $sc->getIdentifier(), $scopes), $this->sendEnabled);
+        if ($ids === []) {
+            throw OAuthServerException::invalidScope('');
+        }
+
+        return array_map(fn (string $id) => new Scope($id), $ids);
     }
 
     // --- Access tokens ---

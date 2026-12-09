@@ -35,13 +35,24 @@ return [
         'password' => '',                     // MOT DE PASSE D'APPLICATION dédié
         'timeout' => 10,
         'drafts_folder' => 'Drafts',
+        'sent_folder' => 'Sent',              // get_thread y cherche vos réponses ; copie des envois validés
+        'trash_folder' => 'Trash',            // update_draft y DÉPLACE l'ancienne version (jamais supprimée)
         'from_name' => '',
     ],
 
-    // Architecture prévue pour un futur outil send_draft : NON implémenté en v1.
-    // Même à true, rien n'est envoyé tant que l'outil n'existe pas dans le code.
+    // Envoi (outil request_send + page /send/… validée par TOTP). DÉSACTIVÉ par défaut.
+    // Claude ne peut jamais envoyer seul : il demande, vous relisez et validez avec votre code TOTP.
     'send' => [
         'enabled' => false,
+        // Destinataires autorisés : adresse exacte ou '@domaine.tld' (domaine exact, sans sous-domaines).
+        // Liste vide = aucun envoi possible, même activé.
         'recipient_allowlist' => [],
+        'approval_ttl' => 900,                // validité du lien de validation, en secondes (60 à 3600)
+        'smtp' => [
+            'host' => 'smtp.example.com',      // SMTP de votre fournisseur
+            'port' => 465,                     // 465 = TLS implicite ; autre port = STARTTLS obligatoire
+            'timeout' => 15,
+            // 'username' / 'password' : par défaut ceux de la section imap.
+        ],
     ],
 ];
