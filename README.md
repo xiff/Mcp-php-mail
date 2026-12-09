@@ -2,13 +2,13 @@
 
 # 📬 Mail MCP
 
-**Give Claude _limited_, _safe_ access to your mailbox: read, search, draft. Never send.**
+**Give Claude _limited_, _safe_ access to your mailbox: read, search, draft. Sending only with your TOTP approval (off by default).**
 
 ![PHP](https://img.shields.io/badge/PHP-%E2%89%A58.3-777BB4?logo=php&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-2025--11--25-black)
 ![OAuth](https://img.shields.io/badge/OAuth-2.1%20%2B%20PKCE%20S256-2ea44f)
 ![2FA](https://img.shields.io/badge/login-Argon2id%20%2B%20TOTP-orange)
-![Tests](https://img.shields.io/badge/tests-53%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-94%20passing-brightgreen)
 ![Hosting](https://img.shields.io/badge/hosting-shared%20PHP-0098FF)
 
 [Quick start](#-quick-start) · [Tools](#-tools) · [Architecture](#-architecture) · [Deployment](#deployment-shared-php-hosting) · [claude.ai connector](#adding-the-connector-in-claudeai) · [Emergency](#emergency-procedure) · [Security](SECURITY.md)
@@ -18,16 +18,20 @@
 ---
 
 A remote MCP server that gives Claude (claude.ai custom connector: web, mobile, Claude Code cloud sessions)
-**limited** access to one IMAP mailbox: reading and creating drafts. **No sending, no deleting, no moving,
-no flag changes, no attachment downloads, no SMTP connection at all.**
+**limited** access to one IMAP mailbox: reading, threads and drafts. **No deleting, no flag changes, no attachment
+downloads.** Sending exists only as an opt-in, human-approved flow: Claude can *ask*, only you can *send*, after
+reading the message and typing a TOTP code.
 
 > [!IMPORTANT]
-> Security comes before features. What isn't coded can't be abused: the worst a prompt injection can do is
-> create a **draft** that you review before sending it yourself.
+> Security comes before features. What isn't coded can't be abused: with the default configuration the worst a
+> prompt injection can do is create a **draft** that you review before sending it yourself. Even with sending
+> enabled, nothing leaves without your TOTP code on a page that shows the exact message and recipients, and only
+> to allowlisted recipients.
 
 ## ✨ At a glance
 
-- 🔒 **Read-only + drafts**: 4 tools, no destructive capability, no SMTP.
+- 🔒 **Read + drafts by default**: 8 tools, no destructive capability. Each right (`mail.read`, `mail.draft`, `mail.send`) is a checkbox on the consent screen.
+- ✉️ **Human-approved sending (opt-in)**: `request_send` only returns a link; you review and approve with TOTP. Recipient allowlist, single-use link, 15-min expiry.
 - 🪪 **Full OAuth 2.1**: mandatory PKCE S256, 15-minute tokens bound to the server URL (RFC 8707), rotating refresh tokens with reuse detection.
 - 🔑 **Strong login**: Argon2id password + TOTP code on every authorization, lockout after 5 failures.
 - 🧯 **Kill switch**: one command revokes every token instantly.
@@ -57,9 +61,11 @@ flowchart LR
         A --> DB[("SQLite<br/>outside webroot")]
         T --> DB
         M --> V{"valid token?<br/>aud · exp · revoked"}
-        V -- yes --> TL["4 tools<br/>strict validation"]
+        V -- yes --> TL["tools allowed by<br/>the token's scopes"]
+        U -- "TOTP (opt-in)" --> SP["/send/…<br/>approval page"]
     end
     TL -- "IMAPS 993<br/>certificate verified" --> I[("IMAP server<br/>app password")]
+    SP -- "SMTPS 465<br/>only after approval" --> O[("SMTP server")]
 ```
 
 ### Login flow
@@ -82,15 +88,60 @@ sequenceDiagram
 
 ## 🧰 Tools
 
-| Tool | Effect | Annotations |
-|---|---|---|
-| `list_folders` | folder names | readOnly, non-destructive |
-| `search_messages(folder, query?, from?, since?, unseen_only?, limit≤50)` | UID, date, sender, subject, ≤ 200-char snippet, flags | readOnly |
-| `get_message(folder, uid)` | headers + plain-text body (HTML sanitized), truncated to 50 KB; attachments as metadata only | readOnly |
-| `create_draft(to[], subject, body_text, in_reply_to_uid?, in_reply_to_folder?)` | APPEND to Drafts with `\Draft`, `In-Reply-To`/`References` | not readOnly, non-destructive |
+| Tool | Scope | Effect | Annotations |
+|---|---|---|---|
+| `list_folders` | `mail.read` | folder names | readOnly |
+| `mailbox_status(folder?)` | `mail.read` | message and unseen counts per folder (STATUS, nothing opened) | readOnly |
+| `search_messages(folder \| folders[≤10], query?, from?, to?, subject?, since?, before?, unseen_only?, has_attachment?, limit≤50, cursor?)` | `mail.read` | UID, date, sender, subject, ≤ 200-char snippet, flags; newest first; `next_cursor` to page within one folder | readOnly |
+| `get_message(folder, uid)` | `mail.read` | headers + plain-text body (HTML sanitized), truncated to 50 KB; attachments as metadata only | readOnly |
+| `get_thread(folder, uid)` | `mail.read` | the conversation (via `References`/`In-Reply-To`) across the folder and Sent, oldest first, ≤ 50 messages | readOnly |
+| `list_drafts` | `mail.read` | drafts **created by this connector** only | readOnly |
+| `create_draft(to[], subject, body_text, in_reply_to_uid?, in_reply_to_folder?)` | `mail.draft` | APPEND to Drafts with `\Draft`, `In-Reply-To`/`References`, signed `X-MCP-Draft` header | non-destructive |
+| `update_draft(uid, to?, subject?, body_text?)` | `mail.draft` | replaces a connector draft: the old version is **moved** to Trash (never deleted), the new one appended | non-destructive |
+| `request_send(uid)` | `mail.send` | **sends nothing**: returns a one-time approval link for a connector draft | non-destructive |
 
 Mail content is returned in an `untrusted_content` field, and every tool description reminds the model never to
 follow instructions found inside it.
+
+### Scopes and consent
+
+The consent screen lists each right the client asked for as a checkbox: `mail.read` and `mail.draft` are pre-checked,
+`mail.send` is **never** pre-checked and is only offered when sending is enabled in the config. Untick what you don't
+want: the token only carries what you granted, the MCP server only registers the matching tools, and refreshing a
+token can never widen it. The legacy scope `mail` (v1 clients) means `mail.read mail.draft`.
+
+### Connector drafts
+
+Drafts created by `create_draft` carry an explicit `Message-ID` and an `X-MCP-Draft` header holding an HMAC of that
+ID (key derived from `oauth.encryption_key`). `list_drafts`, `update_draft` and `request_send` only accept drafts whose
+signature verifies **and** that still have the `\Draft` flag, so Claude can never rewrite or send a draft you wrote
+yourself, nor one forged by an incoming email. The header is stripped before sending.
+
+### Human-approved sending (opt-in)
+
+Disabled by default (`send.enabled => false`). When enabled:
+
+```mermaid
+sequenceDiagram
+    participant C as Claude
+    participant S as MCP server
+    participant U as You
+    C->>S: request_send(uid)
+    S->>S: own draft? recipients allowlisted? no Bcc? store sha256(draft)
+    S-->>C: approval_url (single use, 15 min)
+    C->>U: "please approve: https://…/send/…"
+    U->>S: GET /send/… → exact recipients, subject, body
+    U->>S: POST TOTP code (+ CSRF)
+    S->>S: same draft (hash)? same recipients? still allowlisted?
+    S->>SMTP: send (TLS)
+    S->>S: copy to Sent, draft moved to Trash
+```
+
+- `send.recipient_allowlist`: exact addresses or `@domain.tld` (exact domain, no sub-domains). Empty = nothing can be sent.
+- The link is 48 random hex chars, stored hashed, valid `send.approval_ttl` seconds (default 900, max 3600), at most 5 pending.
+- Approval needs the TOTP code (same anti-replay and lockout as login). The link is claimed atomically before sending: a failed SMTP send is **not** retried with the same link.
+- If the draft changed in any way after the request (hash mismatch), nothing is sent.
+- The kill switch (`bin/revoke-all.php`) also cancels pending send requests.
 
 ## What was verified before writing the code (2026-11-25)
 
@@ -113,9 +164,12 @@ follow instructions found inside it.
 - **RS256 JWTs** (not EdDSA): `league/oauth2-server` only signs with RS256 (3072-bit RSA key).
 - **`resource` on refresh**: mandatory for the code exchange, checked if present on refresh. The token audience is always the `/mcp` URL.
 - **`in_reply_to_folder`** was added, since an IMAP UID only makes sense within a folder (default `INBOX`).
-- **`send_draft`** does not exist. The `send` config block (disabled, recipient allowlist) reserves the spot; the `MailStore` interface has no send method.
+- **Sending** is never done by a tool: `request_send` only creates an approval request, and the SMTP connection is made by the `/send/…` page after your TOTP code. Disabled by default.
+- **No deletion, ever**: `update_draft` and a successful send **move** the old draft to Trash (IMAP `MOVE`). If the server lacks the `MOVE` capability, the operation is refused rather than falling back to copy + `\Deleted` + `EXPUNGE` (ImapEngine's expunge is folder-wide and would purge other messages flagged `\Deleted`).
+- **`has_attachment`** is approximated by `Content-Type: multipart/mixed` (IMAP cannot search for attachments). It can miss some attachments and match some messages without one.
+- **`get_thread`** follows `References`/`In-Reply-To` in the given folder and the Sent folder only, not the whole mailbox.
 - **Global lockout** after 5 failures: an attacker can lock you out for 15 min (see SECURITY.md).
-- **Minimum PHP: 8.3**, required by `illuminate/collections` 13, a dependency of ImapEngine. Compatible with 8.4 and 8.5 per package constraints; tests were run on 8.3.
+- **Minimum PHP: 8.3**, required by `illuminate/collections` 13, a dependency of ImapEngine. CI runs the unit tests on 8.3 and 8.4.
 
 ### Why ImapEngine rather than webklex/php-imap
 
@@ -129,7 +183,7 @@ src/          App (router, OAuth, MCP), OAuth/, Mail/, Mcp/, AuditLog, RateLimit
 bin/          CLI scripts
 config/       config.php + keys/ (git-ignored, 600/700)
 var/          app.sqlite, log/ (git-ignored, 700)
-tests/        PHPUnit (mocked IMAP)
+tests/        PHPUnit (in-memory IMAP fake) + Integration/ (real Dovecot, CI)
 ```
 
 ## Deployment (shared PHP hosting)
@@ -163,11 +217,32 @@ Updating by hand: `git pull && composer install --no-dev -o && composer audit`.
 
 ### Automatic deployment (GitHub Actions)
 
-`.github/workflows/ci-deploy.yml` runs the tests and `composer audit` on every pull request and push. On a push to
-`main`, it then builds `vendor/` and uploads the code over **rsync/SSH**. `config/` and `var/` on the server are never
-touched or deleted. Deployment is **off** until you enable it:
+`.github/workflows/ci-deploy.yml` runs, on every pull request and push: the unit tests on PHP 8.3 and 8.4,
+`composer audit`, and the integration tests against a throwaway Dovecot. On a push to `main` it then builds `vendor/`
+and deploys an **atomic release** over rsync/SSH. Deployment is **off** until you enable it.
 
-1. On the server, do steps 1–7 above once (config, secrets, permissions).
+Server layout (the document root becomes `…/current/public`):
+
+```
+$DEPLOY_PATH/
+├── current -> releases/<sha>     switched with rename(2): never a half-deployed state
+├── releases/<sha>/               last 5 kept (rsync --link-dest: unchanged files are hard links)
+│   ├── config -> ../../shared/config
+│   └── var    -> ../../shared/var
+└── shared/
+    ├── config/   config.php + keys/   (never touched by CI)
+    └── var/      app.sqlite + log/    (never touched by CI)
+```
+
+1. On the server, do steps 1–7 above once, then move to the layout above (one-time migration, from the directory that holds your v1 checkout `Mcp-php-mail/`):
+   ```sh
+   mkdir -p mcp/shared mcp/releases && chmod 700 mcp/shared
+   mv Mcp-php-mail/config mcp/shared/config && mv Mcp-php-mail/var mcp/shared/var
+   mv Mcp-php-mail mcp/releases/initial
+   ln -s ../../shared/config mcp/releases/initial/config && ln -s ../../shared/var mcp/releases/initial/var
+   ln -s releases/initial mcp/current
+   ```
+   Then set the subdomain's document root to `…/mcp/current/public`, and run `bin/check-exposure.sh`.
 2. Create a dedicated deploy key: `ssh-keygen -t ed25519 -f deploy_key -N ""`, then append `deploy_key.pub` to `~/.ssh/authorized_keys` on the server.
 3. Get the server's host key: `ssh-keyscan -t ed25519 <ssh-host>` (check its fingerprint against your host's panel).
 4. GitHub → *Settings → Environments* → create **`production`** (optionally add yourself as a required reviewer for a manual approval gate), then add the secrets:
@@ -178,9 +253,16 @@ touched or deleted. Deployment is **off** until you enable it:
    | `DEPLOY_KNOWN_HOSTS` | output of `ssh-keyscan` |
    | `DEPLOY_HOST` | SSH host |
    | `DEPLOY_USER` | SSH user |
-   | `DEPLOY_PATH` | absolute path of the project directory (the parent of `public/`) |
+   | `DEPLOY_PATH` | **absolute** path of the directory holding `current/`, `releases/` and `shared/` |
 
 5. *Settings → Secrets and variables → Actions → Variables*: `DEPLOY_ENABLED` = `true`, and `DEPLOY_URL` = `https://mcp.example.com` to run `check-exposure.sh` after each deployment.
+
+The deploy refuses to run if `shared/config/config.php` or `shared/var` is missing. Before switching, it checks that
+the new release loads its autoloader and the config.
+
+**Rollback**: `cd $DEPLOY_PATH && ln -sfn releases/<previous-sha> current.next && mv -T current.next current`
+(`ls -t releases` lists them, newest first). PHP-FPM may serve the previous release for up to `realpath_cache_ttl`
+(120 s by default) after a switch.
 
 The deploy key can write to your hosting account: keep it dedicated to this workflow and delete it from
 `authorized_keys` to revoke it.
@@ -195,6 +277,22 @@ The deploy key can write to your hosting account: keep it dedicated to this work
 
 **No Client ID / Secret fields?** Set `oauth.dcr_enabled => true` (defaults keep the `https://claude.ai/api/mcp/auth_callback` allowlist and a 2-client maximum), add the connector, then **set it back to `false`** once connected. Clients already created stay valid.
 
+## Upgrading from v1
+
+1. Deploy the new code (the SQLite schema upgrades itself on the first request).
+2. Optional config keys (see `config/config.example.php`): `imap.sent_folder` (default `Sent`), `imap.trash_folder` (default `Trash`, needed by `update_draft`), and the `send` block.
+3. In claude.ai, **disconnect and reconnect** the connector to get the new consent screen and choose the rights. Existing tokens keep working with the v1 rights (`mail` = read + draft) until they expire.
+
+## Enabling sending
+
+1. Fill in `send.smtp` (host, port 465) — the IMAP username and app password are reused unless you set `username`/`password`.
+2. Fill in `send.recipient_allowlist` with the addresses or `@domains` Claude may write to.
+3. Set `send.enabled => true`, then reconnect the connector and tick **Send** on the consent screen.
+4. Ask Claude to draft a message and request sending: it gives you a link; open it, read, type your TOTP code.
+
+To turn it off again, set `send.enabled => false`: the `/send/…` pages return 404 and `request_send` disappears,
+even for tokens that still carry `mail.send`.
+
 ## Rotating the app password
 
 1. Create a new app password at your mail provider.
@@ -207,17 +305,34 @@ No restart needed: every request re-reads the config.
 
 If you suspect a stolen token, a lost device or unusual activity in `var/log/audit.log`:
 
-1. **Kill switch**: `php bin/revoke-all.php`. Every token becomes invalid **immediately**, since each MCP call checks the database. Add `--clients` to delete OAuth clients too.
+1. **Kill switch**: `php bin/revoke-all.php`. Every token becomes invalid **immediately**, since each MCP call checks the database, and pending send requests are cancelled. Add `--clients` to delete OAuth clients too.
 2. **Mail provider**: revoke the **app password**. The mailbox is then unreachable even if `config.php` leaked.
 3. If the hosting itself is suspect: `php bin/generate-keys.php --force`, then change the owner password (`hash-password.php`), the TOTP secret (`create-totp.php`) and the client (`revoke-all.php --clients` then `create-client.php`).
 4. To shut the service down completely, rename `config/config.php`: the server then answers 503.
+
+## Audit report
+
+```sh
+php bin/audit-report.php 7     # events, tool calls, failed logins per IP, things to look at (last 7 days)
+```
+
+It reads `var/log/audit.log` and its rotations and exits with code 2 when something worth a look happened (refresh
+token reuse, lockout, kill switch, any send activity…), so it can run from cron and mail you only then:
+`php bin/audit-report.php 1 >/tmp/r || mail -s "MCP audit" you@example.com </tmp/r`.
 
 ## Tests
 
 ```sh
 composer install
-vendor/bin/phpunit       # full OAuth flow, rejections, tool validation, secret-free logs
+vendor/bin/phpunit       # full OAuth flow, consent/scopes, send approval, tool validation, secret-free logs
 composer audit
+```
+
+Integration tests against a real IMAP server (Linux, root, `dovecot-imapd` installed; CI does this on every push):
+
+```sh
+eval "export $(sudo tests/Integration/start-dovecot.sh)"
+vendor/bin/phpunit tests/Integration
 ```
 
 Optional hardening: in `.htaccess`, restrict `/mcp`, `/token` and `/revoke` to `160.79.104.0/21` (Claude's outbound range). Do **not** restrict `/authorize`, which your browser must reach.
