@@ -11,7 +11,7 @@
 ![Tests](https://img.shields.io/badge/tests-94%20passing-brightgreen)
 ![Hosting](https://img.shields.io/badge/hosting-shared%20PHP-0098FF)
 
-[Quick start](#-quick-start) · [Tools](#-tools) · [Architecture](#-architecture) · [Deployment](#deployment-shared-php-hosting) · [claude.ai connector](#adding-the-connector-in-claudeai) · [Emergency](#emergency-procedure) · [Security](SECURITY.md)
+[Quick start](#-quick-start) · [Install guide (FR)](INSTALL.md) · [Tools](#-tools) · [Architecture](#-architecture) · [Deployment](#deployment-shared-php-hosting) · [claude.ai connector](#adding-the-connector-in-claudeai) · [Emergency](#emergency-procedure) · [Security](SECURITY.md)
 
 </div>
 
@@ -48,7 +48,7 @@ php bin/generate-keys.php && php bin/hash-password.php && php bin/create-totp.ph
 bin/check-exposure.sh https://mcp.example.com   # every line must say "ok"
 ```
 
-Then in claude.ai: **Connectors → Add** → `https://mcp.example.com/mcp` + Client ID/Secret. Step-by-step details [below](#deployment-shared-php-hosting).
+Then in claude.ai: **Connectors → Add** → `https://mcp.example.com/mcp` + Client ID/Secret. Step-by-step details [below](#deployment-shared-php-hosting), or the complete French guide **[INSTALL.md](INSTALL.md)** (install, every config key, sending, CI deploy, troubleshooting).
 
 ## 🏗 Architecture
 
@@ -335,4 +335,4 @@ eval "export $(sudo tests/Integration/start-dovecot.sh)"
 vendor/bin/phpunit tests/Integration
 ```
 
-Optional hardening: in `.htaccess`, restrict `/mcp`, `/token` and `/revoke` to `160.79.104.0/21` (Claude's outbound range). Do **not** restrict `/authorize`, which your browser must reach.
+Optional hardening: in `.htaccess`, restrict `/mcp`, `/token` and `/revoke` to `160.79.104.0/21` (Claude's outbound range); a tested snippet is in [INSTALL.md § 11](INSTALL.md#11-durcissement-optionnel). Do **not** restrict `/authorize` or `/send/…`, which your browser must reach.
