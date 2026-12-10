@@ -24,7 +24,7 @@ Sending is opt-in and always requires a human with the TOTP secret, on a page ou
 | **Hosting compromise** | Secrets outside the web root (600/700); `public/` holds only `index.php` and `.htaccess`, with extra deny rules. Owner password and client secret hashed (Argon2id). The mailbox is only reachable with a **revocable app password**. Emergency procedure in the README. |
 | **Leaks through errors or logs** | `display_errors=Off`; clients get generic messages. Audit log without passwords, tokens, codes, secrets or mail content (draft bodies excluded), with masking of known sensitive keys as a safety net. A test checks this. |
 | **Application-level DoS** | Rate limits on `/token`, `/revoke`, `/register` (per IP) and `/mcp` (per token). MCP body capped at 1 MB. `limit` ≤ 50, parts over 2 MB skipped, body truncated to 50 KB. |
-| **Dependencies** | `composer.lock` committed, exact versions in `composer.json`, `composer audit` clean as of 2026-12-09 (run in CI on every push). |
+| **Dependencies** | `composer.lock` committed, exact versions in `composer.json`, `composer audit` clean as of 2026-12-10 (run in CI on every push). |
 
 ## Accepted residual risks
 
